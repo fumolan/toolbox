@@ -32,11 +32,10 @@ const BGS = [
 // 下面三项用于「整件外套」的全身图贴片：
 //   width = 基础宽度（占照片宽度的 %）。整件外套要按真实比例画，否则外套相对头会小一半、领口比脖子还窄
 //   knot  = 摆放锚点用领口前缘（领带结上方）对到颈根，而不是肩线
-//   raw   = 边缘不做「反压白底」。这类贴片是从深色底上抠的，压白底反而会把边缘压黑
 const OUTFITS = [
   { id: 'suit', gender: 'm', label: '西装', variants: [
-    { label: '藏蓝', file: 'suit_m_navy.webp', fill: '#f6f6f6', width: 209, knot: true, raw: true },
-    { label: '深灰', file: 'suit_m_gray.webp', fill: '#f6f6f6', width: 209, knot: true, raw: true },
+    { label: '藏蓝', file: 'suit_m_navy.webp', fill: '#f6f6f6', width: 209, knot: true },
+    { label: '深灰', file: 'suit_m_gray.webp', fill: '#f6f6f6', width: 209, knot: true },
   ] },
   // 男装「衬衫·浅蓝」已下架：那张贴片的衣身在原始文件里透明度就是 0（当初预抠时连衣身一起去掉了），
   // 只剩褶皱和轮廓，叠在人身上就是一件「隐形衬衫」。补一张干净的衬衫素材后可按 width / knot 的写法加回
@@ -53,7 +52,8 @@ const OUTFITS = [
     { label: '酒红', file: 'suit_f_wine.webp', anchor: 0.08, stretchFrom: 0.55, fill: '#f6f6f6', width: 139 },
   ] },
   { id: 'shirt-f', gender: 'f', label: '衬衫', variants: [
-    { label: '白', file: 'shirt_f_white.webp', anchor: 0.05, stretchFrom: 0.55 },
+    // 素材是缎面打光的：大面积镜面高光，入库时把高光压暗（softLight）
+    { label: '白', file: 'shirt_f_white.webp', anchor: 0.05, stretchFrom: 0.55, softLight: true },
   ] },
   { id: 'polo-f', gender: 'f', label: '短袖', variants: [
     { label: '白', file: 'polo_f_white.webp', anchor: 0.08, stretchFrom: 0.55 },
@@ -620,23 +620,74 @@ const imgCache = new Map();
 const resolvedImgs = new Map();
 const geoCache = new Map(); // 贴片 → 领口几何 {top, bottom, halfTop, cx}
 
-// 贴片边缘的半透明像素是压在白底上抠出来的，直接叠到蓝底上会留一圈浅色描边：
-// 按「白底 + 半透明前景」反推出前景本色；再把 alpha 拉陡（<30% 归零、>75% 全实），
-// 否则肩口那几行半透明像素会在底色上晕成一条模糊的边。
-// raw = true 的贴片（从深色底上抠的整件外套）原样使用，不做这两步
-function cleanSticker(img, raw) {
+// 贴片边缘处理。原素材的轮廓抠得并不干净：边缘带着一圈几像素宽的半透明渐变（Polo / 衬衫 / 毛衣多为 5~6 像素，
+// 宽处十几像素），叠上去轮廓晕成一条模糊的带子。
+// 现在分两步，对全部贴片一视同仁（不再区分 raw）：
+//   ① 去污：半透明像素的颜色一律换成最近的不透明衣料像素的颜色（从衣料内侧一圈圈向外推）。
+//     之前按「压在白底上」反推本色：底色不是白的地方（深色底上的整件外套）就推错了，所以那几张只能原样用；
+//     不猜底色就没有这个问题
+//   ② 收边：透明度只在 35%~65% 之间过渡，边缘收成 1~2 像素的抗锯齿边。
+//     50% 分界线的位置不变，领口识别（透明度 < 50% 算洞）不受影响
+// 这里只管半透明的边缘。成块的「不透明」残留管不了，也不该在这里管 —— 男式高领毛衣的领口洞里曾横着一条
+// 模特的脖子 / 头发（抠图时没抠干净，以完全不透明的暖褐色留在图里），叠出来是脖子根一圈暗红棕的脏带。
+// 那是素材缺陷，已离线修掉（见 `assets/demo/ATTRIBUTIONS.md`「服装贴片」）
+function cleanSticker(img, softLight) {
   const W = img.naturalWidth, H = img.naturalHeight;
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const ctx = c.getContext('2d');
   ctx.drawImage(img, 0, 0);
-  if (raw) return c;
-  const im = ctx.getImageData(0, 0, W, H), d = im.data;
+  const im = ctx.getImageData(0, 0, W, H), d = im.data, n = W * H;
+  const known = new Uint8Array(n); // 颜色已确定（不透明，或已从衣料推出来）的像素
+  let frontier = [], soft = 0;
+  for (let p = 0; p < n; p++) {
+    if (d[p * 4 + 3] === 255) known[p] = 1;
+    else if (d[p * 4 + 3] > 0) soft++;
+  }
+  if (!soft) return c;
+  for (let p = 0; p < n; p++) {
+    if (!known[p]) continue;
+    const x = p % W;
+    if ((x > 0 && d[(p - 1) * 4 + 3] > 0 && !known[p - 1]) || (x < W - 1 && d[(p + 1) * 4 + 3] > 0 && !known[p + 1]) ||
+        (p >= W && d[(p - W) * 4 + 3] > 0 && !known[p - W]) || (p < n - W && d[(p + W) * 4 + 3] > 0 && !known[p + W])) frontier.push(p);
+  }
+  // 一圈圈向外推，最多 14 圈（素材里最宽的边缘渐变也就 10 来行）；取相邻已知像素的平均色，避免单向拉出色条
+  const sr = new Float32Array(n), sg = new Float32Array(n), sb = new Float32Array(n), cnt = new Uint8Array(n);
+  for (let pass = 0; pass < 14 && frontier.length; pass++) {
+    const cand = []; // 这一圈收到颜色的未知像素
+    for (const p of frontier) {
+      const x = p % W;
+      const push = (q) => {
+        if (known[q] || d[q * 4 + 3] === 0) return;
+        if (cnt[q]++ === 0) cand.push(q);
+        sr[q] += d[p * 4]; sg[q] += d[p * 4 + 1]; sb[q] += d[p * 4 + 2];
+      };
+      if (x > 0) push(p - 1);
+      if (x < W - 1) push(p + 1);
+      if (p >= W) push(p - W);
+      if (p < n - W) push(p + W);
+    }
+    for (const p of cand) {
+      d[p * 4] = sr[p] / cnt[p]; d[p * 4 + 1] = sg[p] / cnt[p]; d[p * 4 + 2] = sb[p] / cnt[p];
+      sr[p] = sg[p] = sb[p] = 0; cnt[p] = 0;
+      known[p] = 1;
+    }
+    frontier = cand;
+  }
+  for (let p = 0; p < n; p++) {
+    const a = d[p * 4 + 3];
+    if (a === 0 || a === 255) continue;
+    d[p * 4 + 3] = Math.round(Math.max(0, Math.min(1, (a / 255 - 0.35) / 0.3)) * 255);
+  }
+  // 高光压暗：过亮的白砍掉超出部分的一半，纯白不至于像塑料。缎面打光的贴片（softLight）门槛更低、压得更多 ——
+  // 那种大面积镜面高光叠到人像上很突兀
+  const hi = softLight ? 225 : 238;
   for (let i = 0; i < d.length; i += 4) {
-    const k = d[i + 3] / 255;
-    if (k === 0 || k === 1) continue;
-    for (let j = 0; j < 3; j++) d[i + j] = Math.max(0, Math.min(255, (d[i + j] - (1 - k) * 255) / k));
-    d[i + 3] = Math.round(Math.max(0, Math.min(1, (k - 0.3) / 0.45)) * 255);
+    if (d[i + 3] === 0) continue;
+    const L = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    if (L <= hi) continue;
+    const k = (hi + (L - hi) * 0.5) / L;
+    d[i] *= k; d[i + 1] *= k; d[i + 2] *= k;
   }
   ctx.putImageData(im, 0, 0);
   return c;
@@ -730,6 +781,46 @@ function analyzeSticker(img) {
     if (a >= 0) runs.push([y, a, b]);
   }
 
+  // 领口垫底（Polo / 衬衫这类低领款用）：领口洞里垫一层「两边的衣料」。按行取洞左右两侧最近的不透明像素的颜色，
+  // 在两者之间做横向渐变 —— 领口里看到的就是领子的内面 / 合拢的前襟，和两边的衣料自然接上。
+  // 之前垫的是左胸面料的中位色：那块在阴影里，比领口的亮白暗一截，看上去像领子里多穿了一件「围兜」
+  let backCanvas = null;
+  if (runs.length) {
+    backCanvas = document.createElement('canvas');
+    backCanvas.width = W; backCanvas.height = H;
+    const bctx = backCanvas.getContext('2d');
+    const edge = (x, y, step) => { // 从洞边往衣料里找：越过紧贴洞边的 3 个像素（领子内缘的滚边 / 阴影线），
+      // 再取 4 个不透明像素；上下共 13 行一起平均。只取本行紧挨洞边的那几个会出横纹 ——
+      // 针织面料明暗逐行变化，滚边有时占 1 个像素有时占 2 个，垫底跟着一行深一行浅
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let dy = -6; dy <= 6; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= H) continue;
+        let run = 0, m = 0; // run：从洞边起连续不透明的像素数
+        for (let i = 0; i < 24 && m < 4; i++) {
+          const xx = x + i * step;
+          if (xx < 0 || xx >= W) break;
+          const q = (yy * W + xx) * 4;
+          if (a[q + 3] < 250) { if (run) break; continue; }
+          if (++run > 3) { r += a[q]; g += a[q + 1]; b += a[q + 2]; m++; }
+        }
+        n += m;
+      }
+      return n ? [r / n, g / n, b / n] : null;
+    };
+    let prevL = null, prevR = null;
+    for (const [y, x0, x1] of runs) {
+      const L = edge(x0 - 1, y, -1) || prevL, R = edge(x1 + 1, y, 1) || prevR;
+      prevL = L || R; prevR = R || L;
+      if (!prevL || !prevR) continue;
+      const gr = bctx.createLinearGradient(x0 - 2, 0, x1 + 3, 0);
+      gr.addColorStop(0, `rgb(${prevL.map(Math.round).join(',')})`);
+      gr.addColorStop(1, `rgb(${prevR.map(Math.round).join(',')})`);
+      bctx.fillStyle = gr;
+      bctx.fillRect(x0 - 2, y, x1 - x0 + 5, 1); // 左右各多铺 2px，压在不透明的衣料下面，不留缝
+    }
+  }
+
   // 封闭的透明 / 半透明碎片（四面被不透明衣料围住：领尖上的缺口、腋下的缝、面料纹理里的针孔、
   // 驳领边上半透明的小斑）：不补的话会从衣服里透出底色或人像。用同一行左右最近的不透明像素混色补上，
   // 合成时叠在贴片之上。与图片边缘连通的「不是完全不透明」的像素是贴片外缘 / 领口及其抗锯齿边，不在此列
@@ -803,19 +894,19 @@ function analyzeSticker(img) {
   const f = chain.wide;
   return {
     top: chain.top, bottom: chain.bottom, minX: chain.minX, maxX: chain.maxX, topRow, padCss, runs,
-    fillCanvas, fillCount,
+    fillCanvas, fillCount, backCanvas,
     halfTop: (f.x1 - f.x0 + 1) / 2, cx: (f.x0 + f.x1) / 2,
     shoulderRow: vals.length ? vals[Math.floor(vals.length * 0.2)] : 0,
   };
 }
 
 
-function loadCloth(file, raw) {
+function loadCloth(file, softLight) {
   if (!imgCache.has(file)) {
     const p = new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
-        const cv = cleanSticker(img, raw);
+        const cv = cleanSticker(img, softLight);
         resolvedImgs.set(file, cv);
         geoCache.set(file, analyzeSticker(cv));
         resolve(cv);
@@ -832,7 +923,7 @@ function ensureClothAndRender() {
   syncUI();
   const variant = currentVariant();
   if (variant) {
-    loadCloth(variant.file, variant.raw).then(() => scheduleRender()).catch(e => show(e.message, 'error'));
+    loadCloth(variant.file, variant.softLight).then(() => scheduleRender()).catch(e => show(e.message, 'error'));
     ensureMlMasks(); // 内置服装要靠「头发 / 皮肤 / 衣服」分割来清原衣服；就绪后自动重画
   }
 }
@@ -907,31 +998,30 @@ function outfitGeom(W, H) {
         g.texBack = { dy: -(bot + m - hole.top) * sy, rect: g.back };
         g.strictNeck = true; // 领口洞里只应看到脖子：洞内不是肤色的像素（衬衫领子等内搭）一并清除
       } else {
-        // 低领的衬衫 / Polo：领口和敞开的前襟里垫一层面料色。人原来的深色上衣被清除后，
-        // 这一块没有东西垫底就会露出底色，像领口里破了个洞；垫面料色看起来像里面穿了件同色的内搭。
-        // 往下多垫一截：逐行跟踪常在前襟的阴影线处提前断开，真实开口比识别到的更深（多出的部分被不透明的衣身盖住）
-        const rs = hole.runs || [];
-        if (rs.length) {
-          const bot = hole.bottom + 0.1 * srcH, last = rs[rs.length - 1];
-          // 路径：左领口外上角 → 沿左内缘往下 → 竖直延长到 bot → 横到右侧 → 沿右内缘往上 → 右领口外上角
-          g.back = [P(hole.cx - h, hole.top - m), ...rs.map(r => P(r[1] - m, r[0])), P(last[1] - m, bot), P(last[2] + m, bot), ...rs.slice().reverse().map(r => P(r[2] + m, r[0])), P(hole.cx + h, hole.top - m)];
-          g.backColor = hole.padCss[0];
-        }
+        // 低领的衬衫 / Polo：领口和敞开的前襟里垫一层「两边的衣料」（见 analyzeSticker 的 backCanvas）。
+        // 人原来的上衣被清除后，这一块没有东西垫底就会露出底色，像领口里破了个洞
+        if (hole.backCanvas) g.backCanvas = hole.backCanvas;
       }
       return g;
     }
     // 领口范围内先垫一层衬衫色（画在人像下面）：人像没拍全 / 被抠掉 / 被清除的部分不会露出底色。
-    // 上沿沿领口的真实形状走（逐行左右边界，从识别结果取得）：垫成矩形会在领尖旁露出直角，
-    // 垫成「领尖连到领带结」的尖 V 又盖不住领口底部 —— 领带结上方会缺口子
-    // 路径：左领尖 → 沿左内缘往下 → 左下 → 底边 → 右下 → 沿右内缘往上 → 右领尖 → 闭合。
+    // 两侧沿领口的真实形状走（逐行左右边界，从识别结果取得）：垫成矩形会在领尖旁露出直角，
+    // 垫成「领尖连到领带结」的尖 V 又盖不住领口底部 —— 领带结上方会缺口子。
+    // 顶边是向下弯的弧：两个领尖最高，往中间（脖子后面）渐渐低下去，衬衫的后领本来就是这样；
+    // 垫成平顶，脖子两侧会露出两块方角的白块（女式西装最明显）
+    // 路径：左领尖 →（弧）→ 右领尖 → 沿右内缘往下 → 右下 → 底边 → 左下 → 沿左内缘往上 → 闭合。
     // 领口内部必须落在多边形里（顶点顺序错了会把它排除在外，领带结上方就露出底色）
     const rs = hole.runs || [[hole.top, hole.cx - hole.halfTop, hole.cx + hole.halfTop], [hole.bottom, hole.cx - 1, hole.cx + 1]];
+    const arc = [];
+    for (let i = 0; i <= 16; i++) {
+      const u = -1 + i / 8;
+      arc.push(P(hole.cx + u * h, hole.top - m + 0.25 * h * (1 - u * u)));
+    }
     g.back = [
-      P(hole.cx - h, hole.top - m),
-      ...rs.map(r => P(r[1] - m, r[0])),
-      P(hole.cx - h, hole.bottom + m), P(hole.cx + h, hole.bottom + m),
-      ...rs.slice().reverse().map(r => P(r[2] + m, r[0])),
-      P(hole.cx + h, hole.top - m),
+      ...arc,
+      ...rs.map(r => P(r[2] + m, r[0])),
+      P(hole.cx + h, hole.bottom + m), P(hole.cx - h, hole.bottom + m),
+      ...rs.slice().reverse().map(r => P(r[1] - m, r[0])),
     ];
 
     // 截断范围 = 服装上轮廓以上（领口两外侧逐列沿轮廓走，并向下多留 2px 让衣缘压在人像上，不留缝）
@@ -948,13 +1038,14 @@ function outfitGeom(W, H) {
       return r;
     };
     // 整件外套贴片是溜肩造型，真人肩膀往往更高更平：只按轮廓截断，原衣服会从溜肩上方露出来；
-    // 只按颜色清除，浅色 / 与肤色相近的衣服又清不掉。所以领侧以外的截断线改成一条略带斜度的
-    // 「平肩线」（贴片自身轮廓更高处仍按轮廓），肩线以下的人像一律截掉，
-    // 肩线与贴片轮廓之间用衣料本色补成西装的垫肩 —— 与原衣服的颜色无关。
-    // 男 / 女式西装都用：女式西装同样溜肩，浅色内搭会从肩上露出来
+    // 只按颜色清除，浅色 / 与肤色相近的衣服又清不掉。所以领侧以外的截断线改成一条带斜度的
+    // 「肩线」（贴片自身轮廓更高处仍按轮廓），肩线以下的人像一律截掉，
+    // 肩线与贴片轮廓之间补成西装的垫肩 —— 与原衣服的颜色无关。
+    // 男 / 女式西装都用：女式西装同样溜肩，浅色内搭会从肩上露出来。
+    // 斜度 0.30（约 17°，接近真人的肩斜）：之前是近乎水平的 0.22，两肩像用尺子画出来的两个方盒
     const neckX = neckPoint(W, H).x, collarTopY = g.yTop + hole.top * sy;
     const shoulderLine = variant.fill
-      ? (X) => collarTopY + 0.03 * W + Math.max(0, Math.abs(X - neckX) - 0.196 * W) * 0.22
+      ? (X) => collarTopY + 0.03 * W + Math.max(0, Math.abs(X - neckX) - 0.17 * W) * 0.3
       : null;
     g.pads = [];
     const outlineAt = (x) => {
@@ -968,7 +1059,8 @@ function outfitGeom(W, H) {
       const o2 = outlineAt(Math.min(x2, srcW - 1));
       const y = Math.min(o.p[1], shoulderLine(o.p[0])), y2 = Math.min(o2.p[1], shoulderLine(o2.p[0]));
       if (Math.min(y, y2) < Math.max(o.p[1], o2.p[1]) - 0.5) {
-        g.pads.push([o.p[0], o2.p[0], Math.min(y, y2), Math.max(o.p[1], o2.p[1]), o.p[0] < neckX ? hole.padCss[0] : hole.padCss[1]]);
+        // 末位是这一段轮廓线的平均高度：垫肩铺贴片自身的面料时以它为轴上下翻折（见 padLayerFor）
+        g.pads.push([o.p[0], o2.p[0], Math.min(y, y2), Math.max(o.p[1], o2.p[1]), o.p[0] < neckX ? hole.padCss[0] : hole.padCss[1], (o.p[1] + o2.p[1]) / 2]);
       }
       return [o.p[0], y];
     };
@@ -1037,7 +1129,7 @@ function neckCleanCanvas(W, H, g, hole) {
     hp = read(mlMasks.hair); cp = read(mlMasks.clothes); sp = read(mlMasks.skin);
   }
   const mlOn = !!hp;
-  let hairLayer = null; // 截断窗口之外的头发单独一层：合成时不截断地叠回去
+  let hairLayer = null; // 头发单独一层：合成时叠在衣服之上（不跟着截断窗口裁）
   // 只有「新衣服挡不住」的位置才需要清理：被不透明衣料 / 补色层 / 垫肩 / V 领补色条盖住、或落在截断窗口之外的
   // 人像像素反正看不见，一律不动。长发披在肩上的部分多半压在衣服下面，连那里一起清，
   // 只会把露在外面的发梢啃出一条直边和锯齿
@@ -1128,7 +1220,9 @@ function neckCleanCanvas(W, H, g, hole) {
         if (bad) {
           if (!isSkin(rg)) nonskin[p] = 1; // 颜色不像肤色的像素（不论明暗）：毛发连通性判断要能穿过浅色的毛梢
           // 浅色衣物（又亮又不透明）与衬衫补色同调，保留，不清；半透明的轮廓边缘像素不豁免 ——
-          // 它们是深色衣物与背景的混色（毛衣领口在脖子两侧留下的一圈灰点）
+          // 它们是深色衣物与背景的混色（毛衣领口在脖子两侧留下一圈灰点）。
+          // 有分割结果时也不放宽：人原来的白衬衫多半正垫在新衬衫半透明的亮部后面，清掉它会从那里透出底色（试过，回归）。
+          // 连「只清分割有把握是衣服的浅色像素」也试过：原衬衫翘出来的领尖并不在这条规则的清除范围内，白清一场
           if (!(L >= 150 && d[k + 3] >= 250)) like[p] = 1;
         }
       }
@@ -1343,16 +1437,20 @@ function neckCleanCanvas(W, H, g, hole) {
       }
     }
     ctx.putImageData(im, 0, 0);
-    // 有截断窗口（高领 / 勾了裁剪的西装）且以分割为准时：窗口外的头发单独存一张。
-    // 合成时人像按窗口截断、头发再不截断地叠回去 —— 披在领子旁边的长发才不会被领口线切平，
-    // 而窗口外的皮肤和原衣服照旧截掉。只认分割判定的头发，兜底的连通性判定不够可靠
-    if (mlOn && g.clip && (prefs.cut || !g.variant.fill)) {
+    // 头发单独存一层，合成时叠在衣服之上（见 compose）：人像先画、贴片后画，垂在肩上 / 胸前的长发
+    // 会被衬衫 / Polo 直接盖断，叠回来才是「头发长在衣服外面」；有截断窗口的款（高领 / 西装）同理，
+    // 窗口外的头发不跟着截。边缘按分割置信度羽化（置信度 0.2 → 0.7 由 55% 过渡到完全不透明）：
+    // 分割只有 256×256，按 50% 一刀切，叠到浅色衣服上是一圈硬壳。
+    // 只认分割判定的头发，兜底的连通性判定不够可靠
+    if (mlOn) {
       const hc = document.createElement('canvas');
       hc.width = W; hc.height = H;
       const him = hc.getContext('2d').createImageData(W, H);
       for (let p = 0; p < W * H; p++) {
         if (!hair[p] || d[p * 4 + 3] === 0) continue;
-        him.data[p * 4] = d[p * 4]; him.data[p * 4 + 1] = d[p * 4 + 1]; him.data[p * 4 + 2] = d[p * 4 + 2]; him.data[p * 4 + 3] = d[p * 4 + 3];
+        const t = Math.max(0, Math.min(1, (hp[p * 4] / 255 - 0.2) / 0.5));
+        him.data[p * 4] = d[p * 4]; him.data[p * 4 + 1] = d[p * 4 + 1]; him.data[p * 4 + 2] = d[p * 4 + 2];
+        him.data[p * 4 + 3] = Math.round(d[p * 4 + 3] * (0.55 + 0.45 * t));
       }
       hc.getContext('2d').putImageData(him, 0, 0);
       hairLayer = hc;
@@ -1360,6 +1458,135 @@ function neckCleanCanvas(W, H, g, hole) {
   }
   neckCleanCache = { key, canvas: c, hairLayer };
   return c;
+}
+
+/* ---------- 合成辅助：贴片色温 / 垫肩纹理 / 接触阴影 ---------- */
+
+// 贴片的色温跟着这张照片的光色走一点：同一件白衬衫，放进钨丝灯下拍的照片里就该偏暖，否则衣服像从别的照片上剪下来的。
+// 光色只能从人脸估，而肤色的红、黄深浅因人而异（晒黑的、容易脸红的比「典型肤色」暖得多）：按整张脸的色度去调，
+// 实测把肤色偏红的男士的白衬衫染成了米色，把偏白的调成发蓝 —— 正好是「衣服和脸不在一个光照里」的另一种样子。
+// 所以只认肤色的「黄 / 蓝平衡」（绿、蓝两通道之比）：它在不同人之间差别很小，随光色变化却明显。
+// 并且留一段死区，正常光线下拍的照片一律不调；只有明显偏黄（室内灯）或偏蓝（阴天 / 背光）时才把衣服往那边带一点。
+// 只调色偏向，亮度不变。只跟照片有关，换衣服、拖动人像都不用重算
+const SKIN_GB = 0.32 / 0.27;                        // 中性光下常见肤色的绿 / 蓝比
+const LIGHT_DEAD_ZONE = 0.05, LIGHT_MAX = 0.12;     // 黄蓝比偏离（对数）多少以内不动 / 最多带到多少
+const tintMemo = { key: '', gains: [1, 1, 1] };
+function garmentGains(W) {
+  const ip = IPD * W / auto.scale; // 瞳距在原图坐标下的像素数（auto.scale 把原图缩放到输出尺寸）
+  const key = [personRev, ip.toFixed(1), auto.ex.toFixed(1), auto.ey.toFixed(1)].join('|');
+  if (tintMemo.key === key) return tintMemo.gains;
+  const pctx = photoCanvas.getContext('2d', { willReadFrequently: true });
+  const sum = [0, 0, 0];
+  let n = 0;
+  // 采样点都落在脸的中部（额头、眉心、眼下偏内的两颊），避开头发、嘴唇和脸廓外的背景
+  for (const [ux, uy] of [[0, -0.8], [0, -0.25], [-0.45, 0.2], [0.45, 0.2]]) {
+    const X = Math.round(auto.ex + ux * ip), Y = Math.round(auto.ey + uy * ip);
+    if (X < 3 || Y < 3 || X >= photoCanvas.width - 3 || Y >= photoCanvas.height - 3) continue;
+    const d = pctx.getImageData(X - 3, Y - 3, 7, 7).data;
+    const s = [[], [], []];
+    for (let i = 0; i < d.length; i += 16) for (let c = 0; c < 3; c++) s[c].push(d[i + c]);
+    for (let c = 0; c < 3; c++) { s[c].sort((p, q) => p - q); sum[c] += s[c][s[c].length >> 1]; }
+    n++;
+  }
+  let gains = [1, 1, 1];
+  if (n && sum[2] > 0) {
+    const d = Math.log((sum[1] / sum[2]) / SKIN_GB);
+    const k = clamp(Math.sign(d) * Math.max(0, Math.abs(d) - LIGHT_DEAD_ZONE), -LIGHT_MAX, LIGHT_MAX);
+    const raw = [Math.exp(0.5 * k), 1, Math.exp(-0.8 * k)]; // 偏黄：红升蓝降；偏蓝：反过来
+    const lum = 0.299 * raw[0] + 0.587 * raw[1] + 0.114 * raw[2];
+    gains = raw.map(v => v / lum);
+  }
+  tintMemo.key = key; tintMemo.gains = gains;
+  return gains;
+}
+
+// 按增益调过色的贴片。整张贴片逐像素乘一遍不便宜，按「贴片 + 增益」缓存；始终从原贴片出发，不叠加误差
+const tintedCache = new Map();
+function tintedSticker(g, gains) {
+  const neutral = !gains || gains.every(v => Math.abs(v - 1) < 0.004);
+  if (neutral) return g.el;
+  const sig = gains.join(',');
+  const hit = tintedCache.get(g.variant.file);
+  if (hit && hit.sig === sig) return hit.canvas;
+  const c = document.createElement('canvas');
+  c.width = g.el.width; c.height = g.el.height;
+  const x = c.getContext('2d');
+  x.drawImage(g.el, 0, 0);
+  const im = x.getImageData(0, 0, c.width, c.height), d = im.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    d[i] = Math.min(255, d[i] * gains[0]);
+    d[i + 1] = Math.min(255, d[i + 1] * gains[1]);
+    d[i + 2] = Math.min(255, d[i + 2] * gains[2]);
+  }
+  x.putImageData(im, 0, 0);
+  tintedCache.clear(); // 只留当前这一张，大贴片占内存
+  tintedCache.set(g.variant.file, { sig, canvas: c });
+  return c;
+}
+
+// 垫肩纹理：垫肩区（肩线与贴片自身轮廓之间）不再是一块纯色矩形，而是把贴片轮廓正下方的面料沿轮廓线上下翻上来 ——
+// 镜像翻折，交界处纹理连续，看着就是西装自己的肩部。贴片在那一小块本来就是透明的地方仍用衣料本色垫底。
+// 只跟贴片几何有关，按几何缓存：拖动人像时几何变了才重画
+let padCache = null;
+function padLayerFor(g, cloth, tintSig, W, H) {
+  const key = [W, H, g.variant.file, tintSig, g.x.toFixed(2), g.yTop.toFixed(2), g.dw.toFixed(2), g.dh.toFixed(2)].join('|');
+  if (padCache && padCache.key === key) return padCache.canvas;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  for (const p of g.pads) {
+    x.fillStyle = p[4];
+    x.fillRect(p[0], p[2], p[1] - p[0] + 0.5, p[3] - p[2] + 1);
+    x.save();
+    x.beginPath();
+    x.rect(p[0], p[2], p[1] - p[0] + 0.5, p[3] - p[2] + 1);
+    x.clip();
+    x.translate(0, 2 * p[5]); // 以轮廓线的平均高度为轴上下翻折
+    x.scale(1, -1);
+    x.imageSmoothingQuality = 'high';
+    drawSticker(x, cloth, g);
+    x.restore();
+  }
+  padCache = { key, canvas: c };
+  return c;
+}
+
+// 黑色轮廓（半分辨率）：保留透明度，颜色一律压成黑 —— 阴影只关心形状
+function halfSilhouette(W, H, paint) {
+  const c = document.createElement('canvas');
+  c.width = Math.ceil(W / 2); c.height = Math.ceil(H / 2);
+  const x = c.getContext('2d');
+  paint(x);
+  x.globalCompositeOperation = 'source-in';
+  x.fillStyle = '#000';
+  x.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+// 蒙版外扩 + 模糊：在半径 r（半分辨率像素）内逐点偏移重复叠加，得到一圈渐变的边。
+// 不用 ctx.filter 的 blur —— iOS Safari 对 canvas filter 支持不全
+function softMask(mask, r, ox, oy) {
+  const c = document.createElement('canvas');
+  c.width = mask.width; c.height = mask.height;
+  const x = c.getContext('2d');
+  let n = 0;
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dy * dy <= r * r) n++;
+  x.globalCompositeOperation = 'lighter';
+  x.globalAlpha = 1 / n;
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    if (dx * dx + dy * dy > r * r) continue;
+    x.drawImage(mask, ox + dx, oy + dy);
+  }
+  return c;
+}
+
+// 用另一张蒙版裁剪（destination-in）或挖掉（destination-out）
+function maskWith(c, op, mask, ox, oy) {
+  const x = c.getContext('2d');
+  x.globalCompositeOperation = op;
+  x.drawImage(mask, ox, oy);
+  x.globalCompositeOperation = 'source-over';
 }
 
 // 上传的衣服照片：默认「宽 = 115% 照片宽、领口在肩线附近」，以颈根为基准叠加平移 / 缩放 / 旋转
@@ -1391,8 +1618,14 @@ function compose(ctx, W, H, withGuide) {
   ctx.fillRect(0, 0, W, H);
 
   const g = prefs.outfit === 'custom' ? null : outfitGeom(W, H);
+  // 贴片按人脸的色温略作校正（见 garmentGains）
+  const gains = g && maskedCanvas && auto ? garmentGains(W) : null;
+  const cloth = g ? tintedSticker(g, gains) : null;
+  const tintSig = gains ? gains.join(',') : '';
 
-  if (g && g.back) {
+  if (g && g.backCanvas) {
+    drawSticker(ctx, g.backCanvas, g); // 低领款：领口里垫「两边的衣料」
+  } else if (g && g.back) {
     ctx.beginPath();
     polyPath(ctx, g.back);
     ctx.fillStyle = g.backColor || g.variant.fill || '#f6f6f6';
@@ -1406,63 +1639,99 @@ function compose(ctx, W, H, withGuide) {
     polyPath(ctx, t.rect);
     ctx.clip();
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(g.el, g.x, g.yTop + t.dy, g.dw, g.dhNat);
+    ctx.drawImage(cloth, g.x, g.yTop + t.dy, g.dw, g.dhNat);
     const x0 = Math.min(t.rect[0][0], t.rect[2][0]), y0 = Math.min(t.rect[0][1], t.rect[2][1]);
     ctx.fillStyle = 'rgba(0,0,0,0.35)'; // 领子里面背光，比外面暗
     ctx.fillRect(x0, y0, Math.abs(t.rect[2][0] - x0), Math.abs(t.rect[2][1] - y0));
     ctx.restore();
   }
 
+  let bodyHalf = null, hairHalf = null, hairLayer = null;
+  const hw = Math.ceil(W / 2), hh = Math.ceil(H / 2);
   if (maskedCanvas && auto) {
     // 自动对齐为基准：双眼中点 → (W/2, EYE_Y·H)，瞳距 → IPD·W；再叠加用户微调
     const s = auto.scale * zoom;
-    // 开襟西装：深色便服清除后的输出坐标系人像（已在最终位置，直接画）
     // 便服清除后的输出坐标系人像（已在最终位置，直接画）。对全部内置服装生效：
-    // 原来的深色上衣不从 Polo / 高领的领口和两肩清掉，就像把新衣服套在外面。
+    // 原来的上衣从新衣服的领口和两肩清掉，就像把新衣服套在外面。
     // 高领款即使勾了「长发勿裁」也清 —— 高领是贴身穿的，领口里露出别的领子很不自然
     const cleaned = g && geoCache.get(g.variant.file) && (prefs.cut || !g.variant.fill)
       ? neckCleanCanvas(W, H, g, geoCache.get(g.variant.file)) : null;
-    ctx.save();
     const clipped = g && g.clip && (prefs.cut || !g.variant.fill); // 领口截断（西装可用「长发勿裁」关闭，高领必须截）
-    if (clipped) {
-      ctx.beginPath();
-      polyPath(ctx, g.clip);
-      ctx.clip();
-    }
-    if (cleaned) {
-      ctx.drawImage(cleaned, 0, 0);
-    } else {
-      ctx.translate(W / 2 + dx, EYE_Y * H + dy);
-      ctx.rotate(rot * Math.PI / 180);
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(maskedCanvas, -auto.ex * s, -auto.ey * s, photoCanvas.width * s, photoCanvas.height * s);
-    }
-    ctx.restore();
-    // 窗口外的头发不截断地叠回去（见 neckCleanCanvas）；cleaned 就是缓存里的那张
-    if (clipped && cleaned && cleaned === neckCleanCache.canvas && neckCleanCache.hairLayer) {
-      ctx.drawImage(neckCleanCache.hairLayer, 0, 0);
-    }
-  }
-
-  if (g && g.pads && g.pads.length) { // 垫肩：平肩线与贴片轮廓之间补上衣料本色
-    for (const p of g.pads) {
-      ctx.fillStyle = p[4];
-      ctx.fillRect(p[0], p[2], p[1] - p[0] + 0.5, p[3] - p[2] + 1);
+    // 把人像按最终位置画到一个画布上；k 是缩放系数（画到半分辨率的轮廓画布上时用 0.5）
+    const paintPerson = (x, k) => {
+      x.save();
+      if (k !== 1) x.scale(k, k);
+      if (clipped) {
+        x.beginPath();
+        polyPath(x, g.clip);
+        x.clip();
+      }
+      if (cleaned) {
+        x.drawImage(cleaned, 0, 0);
+      } else {
+        x.translate(W / 2 + dx, EYE_Y * H + dy);
+        x.rotate(rot * Math.PI / 180);
+        x.imageSmoothingQuality = 'high';
+        x.drawImage(maskedCanvas, -auto.ex * s, -auto.ey * s, photoCanvas.width * s, photoCanvas.height * s);
+      }
+      x.restore();
+    };
+    paintPerson(ctx, 1);
+    // 头发层（见 neckCleanCanvas）稍后叠在衣服之上；cleaned 就是缓存里的那张
+    if (cleaned && cleaned === neckCleanCache.canvas && neckCleanCache.hairLayer) hairLayer = neckCleanCache.hairLayer;
+    if (g) {
+      // 人像身体（不含头发层）的黑色轮廓，半分辨率：接触阴影按它来算，见下面合成衣服处
+      bodyHalf = halfSilhouette(W, H, (x) => paintPerson(x, 0.5));
+      if (hairLayer) hairHalf = halfSilhouette(W, H, (x) => x.drawImage(hairLayer, 0, 0, hw, hh));
     }
   }
 
   if (prefs.outfit === 'custom') {
     drawClothCustom(ctx, W, H);
   } else if (g) {
-    if (g.fill) { // V 领补衬衫色：盖住人自己的衣领，也保证领口里不会露出底色
-      ctx.beginPath();
-      polyPath(ctx, g.fill);
-      ctx.fillStyle = g.variant.fill;
-      ctx.fill();
-    }
-    drawSticker(ctx, g.el, g);
     const geo = geoCache.get(g.variant.file);
-    if (geo && geo.fillCount) drawSticker(ctx, geo.fillCanvas, g); // 贴片里封闭的透明碎片：补色层叠在贴片之上
+    // 衣服层（垫肩纹理 → V 领补色 → 贴片 → 封闭碎片补色）先画到离屏画布上：接触阴影要按它的轮廓裁剪
+    const layer = document.createElement('canvas');
+    layer.width = W; layer.height = H;
+    const lx = layer.getContext('2d');
+    if (g.pads && g.pads.length) lx.drawImage(padLayerFor(g, cloth, tintSig, W, H), 0, 0);
+    if (g.fill) { // V 领补衬衫色：盖住人自己的衣领，也保证领口里不会露出底色
+      lx.beginPath();
+      polyPath(lx, g.fill);
+      lx.fillStyle = g.variant.fill;
+      lx.fill();
+    }
+    drawSticker(lx, cloth, g);
+    if (geo && geo.fillCount) drawSticker(lx, geo.fillCanvas, g); // 贴片里封闭的透明碎片：补色层叠在贴片之上
+
+    if (bodyHalf) {
+      const garmentHalf = halfSilhouette(W, H, (x) => x.drawImage(layer, 0, 0, hw, hh));
+      // 看得见的人像 = 人像减去被衣服盖住的部分，再加上叠在衣服上面的头发。两种阴影都只按它来算：
+      // 人原来的上衣也还留在人像里（反正会被衣服盖住，清除时没动它），拿整个人像的轮廓去投影，
+      // 衣服上就会沿着那件旧衣服的边冒出一圈圈暗带
+      maskWith(bodyHalf, 'destination-out', garmentHalf, 0, 0);
+      if (hairHalf) bodyHalf.getContext('2d').drawImage(hairHalf, 0, 0);
+      // ① 衣服压在人身上的阴影：领口贴着脖子的那一圈，人像上紧挨衣服边缘的一条暗带（光被衣服挡住）。
+      //    轮廓整体上移 1 格再外扩，阴影落在衣服边缘的上方和两侧；只画在人像上，衣服随后盖住自己那部分
+      const under = softMask(garmentHalf, 2, 0, -1);
+      maskWith(under, 'destination-in', bodyHalf, 0, 0);
+      ctx.globalAlpha = 0.34;
+      ctx.drawImage(under, 0, 0, W, H);
+      ctx.globalAlpha = 1;
+      ctx.drawImage(layer, 0, 0);
+      // ② 人压在衣服上的阴影：头发落在肩上、脖子贴着领子。轮廓整体下移 2 格再外扩，然后挖掉人像自己 ——
+      //    上移的那点正好抵消向上的外扩：人像上方不留阴影，两侧一圈窄边，下方一条宽带（光从上来）。
+      //    只落在衣服上；躲在脖子后面的整块领子是人像自己占据的部分，不会被整块压暗
+      const over = softMask(bodyHalf, 2, 0, 2);
+      maskWith(over, 'destination-in', garmentHalf, 0, 0);
+      maskWith(over, 'destination-out', bodyHalf, 0, 0);
+      ctx.globalAlpha = 0.3;
+      ctx.drawImage(over, 0, 0, W, H);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.drawImage(layer, 0, 0);
+    }
+    if (hairLayer) ctx.drawImage(hairLayer, 0, 0); // 头发长在衣服外面：最后叠上去
   }
 
   if (withGuide && isBrush() && brushPos && auto) { // 笔刷圈仅预览，不进导出
@@ -1507,7 +1776,31 @@ function compose(ctx, W, H, withGuide) {
 // ?debug=1：暴露内部状态给自动化排查（只读；不影响正常使用）
 if (DEBUG) window.__idphoto = {
   geoCache, neck: () => neckCleanCache && neckCleanCache.canvas, outfitGeom,
+  hair: () => neckCleanCache && neckCleanCache.hairLayer, // 清理后单独存下的头发层（叠在衣服之上）
+  // 导出尺寸下的中间层（清理后的本人画布 / 头发层），PNG 数据 URL
+  layers: (W, H) => {
+    const g = outfitGeom(W, H), c = neckCleanCanvas(W, H, g, geoCache.get(g.variant.file));
+    return { clean: c.toDataURL('image/png'), hair: neckCleanCache.hairLayer ? neckCleanCache.hairLayer.toDataURL('image/png') : null };
+  },
   ml: () => ({ ready: !!mlMasks, failed: mlFailed, busy: !!mlJob, rev: mlRev }),
+  gains: () => tintMemo.gains, // 最近一次算出的贴片色温增益
+  // 多类分割的置信度图，按人像同样的变换画到输出坐标，返回 PNG 数据 URL（R=头发 G=衣服 B=皮肤）
+  maps: (W, H) => {
+    if (!mlMasks) return null;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    const s = auto.scale * zoom;
+    const at = (img) => {
+      x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, W, H);
+      x.drawImage(img, W / 2 + dx - auto.ex * s, EYE_Y * H + dy - auto.ey * s, photoCanvas.width * s, photoCanvas.height * s);
+      return x.getImageData(0, 0, W, H).data;
+    };
+    const h = at(mlMasks.hair), cl = at(mlMasks.clothes), sk = at(mlMasks.skin);
+    const out = x.createImageData(W, H);
+    for (let p = 0; p < W * H; p++) { out.data[p * 4] = h[p * 4]; out.data[p * 4 + 1] = cl[p * 4]; out.data[p * 4 + 2] = sk[p * 4]; out.data[p * 4 + 3] = 255; }
+    x.putImageData(out, 0, 0);
+    return c.toDataURL('image/png');
+  },
 };
 
 const pv = $('preview');
@@ -1785,7 +2078,8 @@ async function loadDemo(d) {
     await processPhoto(blob);
     // ?download=1：自动导出成片；?post=1：POST 回开发服务器存盘（自动化测试用）
     const params = new URLSearchParams(location.search);
-    setTimeout(() => {
+    setTimeout(async () => {
+      await stickerReady();
       const c = exportCanvas();
       if (!c) return;
       const name = `demo_${d.id}.png`;
@@ -1985,6 +2279,13 @@ function exportCanvas() {
   return c;
 }
 
+// 导出前等当前款式的贴片加载完：刚点完服装就按「下载」，贴片可能还在路上，
+// 那样导出的成片里就没有这件衣服。加载失败的提示由 ensureClothAndRender 负责，这里照常导出
+function stickerReady() {
+  const v = currentVariant();
+  return v ? loadCloth(v.file, v.softLight).catch(() => {}) : Promise.resolve();
+}
+
 function fileName(ext) {
   const s = SIZES.find(x => x.id === prefs.size);
   const bg = BGS.find(b => b.id === prefs.bg);
@@ -2000,12 +2301,14 @@ function downloadBlob(blob, name, btn) {
   if (btn) flash(btn, '已下载 ✓');
 }
 
-$('downloadBtn').onclick = function () {
+$('downloadBtn').onclick = async function () {
+  await stickerReady();
   const c = exportCanvas();
   if (c) c.toBlob(b => b && downloadBlob(b, fileName('png'), this), 'image/png');
 };
 
-$('copyBtn').onclick = function () {
+$('copyBtn').onclick = async function () {
+  await stickerReady();
   const c = exportCanvas();
   if (!c) return;
   navigator.clipboard.write([new ClipboardItem({ 'image/png': new Promise(r => c.toBlob(r, 'image/png')) })])
@@ -2014,7 +2317,8 @@ $('copyBtn').onclick = function () {
 };
 
 // 六寸排版照：152×102mm @300DPI = 1795×1205，自动铺满 + 裁切线
-$('sheetBtn').onclick = function () {
+$('sheetBtn').onclick = async function () {
+  await stickerReady();
   const c = exportCanvas();
   if (!c) return;
   const SW = 1795, SH = 1205, margin = 28, gap = 10;
